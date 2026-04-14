@@ -1,0 +1,375 @@
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local Players   = game:GetService("Players")
+
+local LocalPlayer = Players.LocalPlayer
+
+local SETTINGS = {
+    COLOR_MINE       = Color3.fromRGB(255, 40, 40),
+    COLOR_SAFE       = Color3.fromRGB(0, 160, 255),
+    LINE_THICKNESS   = 0.15,
+    DETECTION_RADIUS = 50,
+    DETECT_INTERVAL  = 0.1,   -- arena proximity check (cheaper, less frequent)
+    SOLVE_INTERVAL   = 0.05,  -- solver + highlight tick
+}
+
+local state = {
+    currentArena    = nil,
+    currentSide     = nil,
+    tileFolder      = nil,
+    cells           = {},
+    grid            = {},
+    numbered        = {},
+    toFlag          = {},
+    toClear         = {},
+    lastDetect      = 0,
+    lastSolve       = 0,
+    folderConns     = {},     -- connections watching the current tileFolder
+}
+
+-- Pre-cached references — built once, not every tick
+local ArenasFolder = nil
+local BoardCache   = {}       -- { arena, side, board (part) }
+
+--------------------------------------------------------------------------------
+-- BOARD CACHE  (built once at startup + on arena add/remove)
+--------------------------------------------------------------------------------
+local function BuildBoardCache()
+    ArenasFolder = Workspace:FindFirstChild("Objects")
+               and Workspace.Objects:FindFirstChild("Arenas")
+    BoardCache = {}
+    if not ArenasFolder then return end
+
+    for _, arena in ipairs(ArenasFolder:GetChildren()) do
+        local boards = arena:FindFirstChild("Boards")
+        if boards then
+            local lb = boards:FindFirstChild("LeftBoard")
+            local rb = boards:FindFirstChild("RightBoard")
+            if lb then table.insert(BoardCache, { arena=arena, side="Left",  board=lb }) end
+            if rb then table.insert(BoardCache, { arena=arena, side="Right", board=rb }) end
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- VISUALS
+--------------------------------------------------------------------------------
+local function updateHighlight(cell, status)
+    local p  = cell.part
+    local hl = p:FindFirstChild("SolverHighlight")
+
+    if status == "none" then
+        if hl then hl:Destroy() end
+        return
+    end
+
+    if not hl then
+        hl = Instance.new("SelectionBox")
+        hl.Name               = "SolverHighlight"
+        hl.Parent             = p
+        hl.Adornee            = p
+        hl.LineThickness      = SETTINGS.LINE_THICKNESS
+        hl.SurfaceTransparency = 1
+    end
+    hl.Color3       = (status == "mine" and SETTINGS.COLOR_MINE) or SETTINGS.COLOR_SAFE
+    hl.Transparency = 0
+end
+
+--------------------------------------------------------------------------------
+-- CLEAR STATE
+--------------------------------------------------------------------------------
+local function ClearState()
+    for _, conn in ipairs(state.folderConns) do conn:Disconnect() end
+    state.folderConns  = {}
+    state.currentArena = nil
+    state.currentSide  = nil
+    state.tileFolder   = nil
+    state.cells        = {}
+    state.grid         = {}
+    state.toFlag       = {}
+    state.toClear      = {}
+end
+
+--------------------------------------------------------------------------------
+-- GRID BUILD
+--------------------------------------------------------------------------------
+local function BuildGrid()
+    state.cells  = {}
+    state.grid   = {}
+    state.toFlag = {}
+    state.toClear = {}
+    if not state.tileFolder then return end
+
+    -- Defer one frame so all tiles are fully parented after a reload
+    task.defer(function()
+        if not state.tileFolder then return end
+
+        for _, tile in ipairs(state.tileFolder:GetChildren()) do
+            local x, y = string.match(tile.Name, "^(-?%d+):(-?%d+)$")
+            if x and y then
+                local cell = {
+                    part    = tile,
+                    x       = tonumber(x), y = tonumber(y),
+                    neigh   = {},
+                    state   = "unknown", covered = true, number = -1
+                }
+                if not state.grid[cell.x] then state.grid[cell.x] = {} end
+                state.grid[cell.x][cell.y] = cell
+                table.insert(state.cells, cell)
+            end
+        end
+
+        for _, cell in ipairs(state.cells) do
+            for dx = -1, 1 do for dy = -1, 1 do
+                if not (dx == 0 and dy == 0) then
+                    local n = state.grid[cell.x+dx] and state.grid[cell.x+dx][cell.y+dy]
+                    if n then table.insert(cell.neigh, n) end
+                end
+            end end
+        end
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- TILE FOLDER WATCHER
+-- Fires when tiles are wiped and repopulated (round reset / arena reload)
+--------------------------------------------------------------------------------
+local rebuildDebounce = false
+local function ScheduleRebuild()
+    if rebuildDebounce then return end
+    rebuildDebounce = true
+    task.delay(0.2, function()
+        rebuildDebounce = false
+        if state.tileFolder then BuildGrid() end
+    end)
+end
+
+local function WatchTileFolder(folder)
+    for _, conn in ipairs(state.folderConns) do conn:Disconnect() end
+    state.folderConns = {}
+
+    -- Tiles re-added after round reset → rebuild grid
+    table.insert(state.folderConns,
+        folder.ChildAdded:Connect(function() ScheduleRebuild() end)
+    )
+    -- Folder destroyed (full arena unload) → clear so detection re-locks
+    table.insert(state.folderConns,
+        folder.AncestryChanged:Connect(function(_, newParent)
+            if newParent == nil then ClearState() end
+        end)
+    )
+end
+
+--------------------------------------------------------------------------------
+-- INSTANCE VALIDITY
+--------------------------------------------------------------------------------
+local function IsAlive(inst)
+    return inst and inst.Parent ~= nil
+end
+
+--------------------------------------------------------------------------------
+-- ARENA DETECTION  (runs at DETECT_INTERVAL, not every frame)
+--------------------------------------------------------------------------------
+local function DetectArena()
+    if not ArenasFolder then BuildBoardCache() end
+    if #BoardCache == 0 then return end
+
+    local character = LocalPlayer.Character
+    if not character then return end
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local pos = hrp.Position
+
+    -- Invalidate if current arena was destroyed by a reload
+    if state.currentArena and not IsAlive(state.currentArena) then
+        ClearState()
+    end
+
+    local closestEntry, minDist = nil, SETTINGS.DETECTION_RADIUS
+    for _, entry in ipairs(BoardCache) do
+        if IsAlive(entry.board) then
+            local d = (pos - entry.board.Position).Magnitude
+            if d < minDist then minDist = d; closestEntry = entry end
+        end
+    end
+
+    if not closestEntry then
+        if state.currentArena then ClearState() end
+        return
+    end
+
+    local newArena  = closestEntry.arena
+    local newSide   = closestEntry.side
+    local newFolder = newArena.Boards:FindFirstChild(newSide)
+
+    -- KEY FIX: also rebuild when the folder Instance itself changed
+    -- (same arena name but reloaded = brand-new Instance reference)
+    if newArena  == state.currentArena
+    and newSide  == state.currentSide
+    and newFolder == state.tileFolder then
+        return  -- Truly nothing changed
+    end
+
+    state.currentArena = newArena
+    state.currentSide  = newSide
+    state.tileFolder   = newFolder
+
+    if state.tileFolder then
+        WatchTileFolder(state.tileFolder)
+        BuildGrid()
+    end
+end
+
+--------------------------------------------------------------------------------
+-- CELL STATE REFRESH (unchanged logic)
+--------------------------------------------------------------------------------
+local function refreshCellStates()
+    if not state.tileFolder then return end
+    state.numbered = {}
+
+    for _, cell in ipairs(state.cells) do
+        local p = cell.part
+        if not IsAlive(p) then continue end
+
+        local realChildCount = 0
+        for _, child in ipairs(p:GetChildren()) do
+            if child.Name ~= "SolverHighlight" then realChildCount += 1 end
+        end
+
+        local surfaceGui  = p:FindFirstChildOfClass("SurfaceGui")
+        local imageLabel  = surfaceGui and surfaceGui:FindFirstChildOfClass("ImageLabel")
+
+        if imageLabel and imageLabel.ImageRectOffset.Y ~= 0 then
+            cell.state   = "flagged"
+            cell.covered = false
+        elseif realChildCount == 1 then
+            cell.covered = false
+            cell.state   = "number"
+            cell.number  = 0
+            table.insert(state.numbered, cell)
+        elseif realChildCount == 2 then
+            if imageLabel and imageLabel.ImageRectOffset.Y == 0 then
+                local num    = math.floor(imageLabel.ImageRectOffset.X / 66) + 1
+                cell.covered = false
+                cell.state   = "number"
+                cell.number  = num
+                table.insert(state.numbered, cell)
+            else
+                cell.state   = "unknown"
+                cell.covered = true
+            end
+        else
+            cell.state   = "unknown"
+            cell.covered = true
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- THE PATTERN MASTER SOLVER (unchanged logic)
+--------------------------------------------------------------------------------
+local function runPatternMaster(knownFlags, toClear)
+    local changed = false
+    local sets    = {}
+
+    for _, cell in ipairs(state.numbered) do
+        local unkSet, unkList, fCount = {}, {}, 0
+        for _, n in ipairs(cell.neigh) do
+            if knownFlags[n] or n.state == "flagged" then
+                fCount += 1
+            elseif n.covered and not toClear[n] then
+                unkSet[n] = true
+                table.insert(unkList, n)
+            end
+        end
+        local req = cell.number - fCount
+        if #unkList > 0 then
+            table.insert(sets, {set=unkSet, list=unkList, req=req, size=#unkList})
+        end
+    end
+
+    for _, s in ipairs(sets) do
+        if s.req == s.size and s.size > 0 then
+            for _, u in ipairs(s.list) do
+                if not knownFlags[u] then knownFlags[u] = true; changed = true end
+            end
+        elseif s.req == 0 and s.size > 0 then
+            for _, u in ipairs(s.list) do
+                if not toClear[u] then toClear[u] = true; changed = true end
+            end
+        end
+    end
+
+    if changed then return true end
+
+    -- Subset Logic
+    for i = 1, #sets do
+        for j = 1, #sets do
+            if i ~= j then
+                local setA, setB = sets[i], sets[j]
+                if setA.size < setB.size then
+                    local isSubset = true
+                    for u in pairs(setA.set) do if not setB.set[u] then isSubset = false; break end end
+                    if isSubset then
+                        local dReq, dSize = setB.req - setA.req, setB.size - setA.size
+                        if dReq == dSize and dSize > 0 then
+                            for u in pairs(setB.set) do
+                                if not setA.set[u] and not knownFlags[u] then knownFlags[u] = true; changed = true end
+                            end
+                        elseif dReq == 0 and dSize > 0 then
+                            for u in pairs(setB.set) do
+                                if not setA.set[u] and not toClear[u] then toClear[u] = true; changed = true end
+                            end
+                        end
+                    end
+                end
+            end
+            if changed then return true end
+        end
+    end
+    return false
+end
+
+local function solve()
+    local knownFlags, toClear = {}, {}
+    local changed = true
+    while changed do
+        changed = runPatternMaster(knownFlags, toClear)
+    end
+    state.toFlag  = knownFlags
+    state.toClear = toClear
+end
+
+--------------------------------------------------------------------------------
+-- MAIN LOOP
+--------------------------------------------------------------------------------
+BuildBoardCache()
+
+if ArenasFolder then
+    ArenasFolder.ChildAdded:Connect(function() BuildBoardCache() end)
+    ArenasFolder.ChildRemoved:Connect(function() BuildBoardCache() end)
+end
+
+RunService.Heartbeat:Connect(function()
+    local now = tick()
+
+    if now - state.lastDetect >= SETTINGS.DETECT_INTERVAL then
+        state.lastDetect = now
+        DetectArena()
+    end
+
+    if now - state.lastSolve >= SETTINGS.SOLVE_INTERVAL then
+        state.lastSolve = now
+        if not state.tileFolder or #state.cells == 0 then return end
+
+        refreshCellStates()
+        solve()
+
+        for _, cell in ipairs(state.cells) do
+            if not IsAlive(cell.part) then continue end
+            if state.toFlag[cell] then updateHighlight(cell, "mine")
+            elseif state.toClear[cell] then updateHighlight(cell, "safe")
+            else updateHighlight(cell, "none") end
+        end
+    end
+end)
