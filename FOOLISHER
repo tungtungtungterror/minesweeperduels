@@ -10,7 +10,7 @@ local SETTINGS = {
     LINE_THICKNESS   = 0.15,
     DETECTION_RADIUS = 50,
     DETECT_INTERVAL  = 0.1,   -- arena proximity check (cheaper, less frequent)
-    SOLVE_INTERVAL   = 0.05,  -- solver + highlight tick
+    SOLVE_INTERVAL   = 0.01,  -- solver + highlight tick
 }
 
 local state = {
